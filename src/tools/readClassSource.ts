@@ -1,13 +1,29 @@
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { z } from "zod";
 import { resolveLcpPath } from "../utils/resolvePaths.js";
-import { parseLcp, parseStClass } from "../utils/lasalXml.js";
+import { extractStMethod, parseLcp, parseStClass, parseStMethods } from "../utils/lasalXml.js";
 import { isProcessRunning } from "../utils/engine.js";
 import { respond, fail } from "../utils/respond.js";
 import { assertUnchanged, FileChangedError, stampFile } from "../core/project/locks.js";
 
+const patchEditSchema = z.object({
+  old_text: z.string().min(1).describe("Exact existing text block to replace."),
+  new_text: z.string().describe("Replacement text (latin1-compatible)."),
+  replace_all: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("Replace every occurrence instead of requiring a unique match."),
+});
+
 export const classSourceSchema = {
-  action: z.enum(["read", "write"]).describe("'read' returns the source; 'write' overwrites it."),
+  action: z
+    .enum(["read", "write", "list_methods", "read_method", "patch"])
+    .describe(
+      "'read' returns full source; 'list_methods' lists method names & line ranges; " +
+        "'read_method' returns one method body; 'patch' applies exact search/replace edits; " +
+        "'write' overwrites the entire file.",
+    ),
   class_name: z.string().describe("Name of the CLASS 2 class (e.g. 'Palletizer')."),
   lcp_path: z.string().optional().describe("Absolute path to the .lcp file. Omit to use the selected project."),
   include_header: z
@@ -15,6 +31,20 @@ export const classSourceSchema = {
     .optional()
     .default(false)
     .describe("Also return the .h file contents (read only). Default false."),
+  method_name: z
+    .string()
+    .optional()
+    .describe("Method name (bare like 'Run' or qualified like 'Motor::Run') for read_method."),
+  target: z
+    .enum(["st", "h"])
+    .optional()
+    .default("st")
+    .describe("Target file for 'patch' action ('st' or 'h'). Default 'st'."),
+  edits: z
+    .array(patchEditSchema)
+    .min(1)
+    .optional()
+    .describe("Ordered search/replace edits for 'patch' action (atomic — all succeed or nothing is written)."),
   source: z
     .string()
     .optional()
@@ -23,6 +53,10 @@ export const classSourceSchema = {
     .string()
     .optional()
     .describe("Content to write to the .h file. Omit to leave it unchanged (write only)."),
+  expected_stamp: z
+    .object({ mtimeMs: z.number(), size: z.number() })
+    .optional()
+    .describe("Optional file stamp from read/list_methods/read_method to reject stale writes or patches."),
 };
 
 function resolveStPath(lcpPath: string, className: string): { stPath: string } | { error: string } {
@@ -72,11 +106,39 @@ function validateLatin1(s: string): { ok: boolean; offending?: { char: string; c
   };
 }
 
+function formatLatin1Error(label: string, s: string): ReturnType<typeof fail> | null {
+  const validation = validateLatin1(s);
+  if (validation.ok) return null;
+  const details = validation.offending!.map((o) => `'${o.char}' (code: ${o.code}) at index ${o.index}`).join(", ");
+  return fail(`${label} contains non-latin1 characters.`, [
+    "Make sure all characters are representable in ISO-8859-1 (latin1). Offending characters: " + details,
+  ]);
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += needle.length;
+  }
+  return count;
+}
+
+export interface PatchEdit {
+  old_text: string;
+  new_text: string;
+  replace_all?: boolean;
+}
+
 export async function classSourceHandler(args: {
-  action: "read" | "write";
+  action: "read" | "write" | "list_methods" | "read_method" | "patch";
   class_name: string;
   lcp_path?: string;
   include_header?: boolean;
+  method_name?: string;
+  target?: "st" | "h";
+  edits?: PatchEdit[];
   source?: string;
   header_source?: string;
   expected_stamp?: { mtimeMs: number; size: number };
@@ -110,13 +172,55 @@ export async function classSourceHandler(args: {
     return respond(result);
   }
 
-  // write
+  if (args.action === "list_methods") {
+    const raw = readFileSync(stPath, "latin1");
+    const methods = parseStMethods(raw);
+    return respond({
+      ok: true,
+      className: args.class_name,
+      stPath,
+      stamp: stampFile(stPath),
+      totalLines: raw.split(/\r?\n/).length,
+      methods,
+    });
+  }
+
+  if (args.action === "read_method") {
+    if (!args.method_name?.trim()) {
+      return fail("method_name is required for action 'read_method'", [
+        "Pass method_name (e.g. 'Background' or 'Class::Background'), or call list_methods first.",
+      ]);
+    }
+    const raw = readFileSync(stPath, "latin1");
+    const extracted = extractStMethod(raw, args.method_name);
+    if (!extracted) {
+      const available = parseStMethods(raw).map((m) => m.name);
+      return fail(`Method "${args.method_name}" not found in class "${args.class_name}".`, [
+        available.length ? `Available methods: ${available.join(", ")}` : "No method bodies found in this .st file.",
+      ]);
+    }
+    return respond({
+      ok: true,
+      className: args.class_name,
+      stPath,
+      stamp: stampFile(stPath),
+      method: extracted.method,
+      source: extracted.source,
+    });
+  }
+
+  const targetKind = args.action === "patch" ? (args.target ?? "st") : "st";
+  const targetPath = targetKind === "h" ? stPath.replace(/\.st$/, ".h") : stPath;
+  if (args.action === "patch" && !existsSync(targetPath)) {
+    return fail(`Target file not found: ${targetPath}`, ["Verify the .h file exists for this class."]);
+  }
+
   if (args.expected_stamp) {
     try {
-      assertUnchanged({ path: stPath, ...args.expected_stamp });
+      assertUnchanged({ path: targetPath, ...args.expected_stamp });
     } catch (error) {
       if (error instanceof FileChangedError) {
-        return fail(error.message, ["Re-read the class source and pass the new stamp before writing."]);
+        return fail(error.message, ["Re-read the class or method source and pass the new stamp before editing."]);
       }
       throw error;
     }
@@ -128,29 +232,78 @@ export async function classSourceHandler(args: {
     ]);
   }
 
+  if (args.action === "patch") {
+    if (!args.edits || args.edits.length === 0) {
+      return fail("edits is required for action 'patch'", ["Provide at least one { old_text, new_text } edit."]);
+    }
+
+    const existing = readFileSync(targetPath, "latin1");
+    const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+    const totalLinesBefore = existing.split(/\r?\n/).length;
+    let next = existing;
+
+    for (let i = 0; i < args.edits.length; i++) {
+      const edit = args.edits[i]!;
+      const latin1Err = formatLatin1Error(`Edit #${i + 1} new_text`, edit.new_text);
+      if (latin1Err) return latin1Err;
+
+      const oldNorm = edit.old_text.replace(/\r\n/g, "\n").replace(/\n/g, eol);
+      const newNorm = edit.new_text.replace(/\r\n/g, "\n").replace(/\n/g, eol);
+
+      const matches = countOccurrences(next, oldNorm);
+      if (matches === 0) {
+        return fail(`Edit #${i + 1}: old_text not found in ${targetPath}`, [
+          "Re-read the method or class source and provide an exact snippet.",
+        ]);
+      }
+      if (matches > 1 && !edit.replace_all) {
+        return fail(
+          `Edit #${i + 1}: old_text matched ${matches} times; provide more surrounding context or set replace_all: true`,
+          ["Include additional surrounding lines in old_text so the match is unique."],
+        );
+      }
+
+      if (edit.replace_all) {
+        next = next.split(oldNorm).join(newNorm);
+      } else {
+        const idx = next.indexOf(oldNorm);
+        next = next.slice(0, idx) + newNorm + next.slice(idx + oldNorm.length);
+      }
+    }
+
+    const finalErr = formatLatin1Error("Patched output", next);
+    if (finalErr) return finalErr;
+
+    try {
+      writeFileSync(targetPath, next, "latin1");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return fail(`Failed to write ${targetPath}: ${msg}`, []);
+    }
+
+    return respond({
+      ok: true,
+      className: args.class_name,
+      target: targetKind,
+      path: targetPath,
+      stamp: stampFile(targetPath),
+      editsApplied: args.edits.length,
+      totalLinesBefore,
+      totalLinesAfter: next.split(/\r?\n/).length,
+    });
+  }
+
+  // write
   if (!args.source) {
     return fail("source is required for action 'write'", ["Provide the source parameter."]);
   }
 
-  // Validate latin1
-  const validation = validateLatin1(args.source);
-  if (!validation.ok) {
-    const details = validation.offending!.map((o) => `'${o.char}' (code: ${o.code}) at index ${o.index}`).join(", ");
-    return fail("Source contains non-latin1 characters.", [
-      "Make sure all characters in the source are representable in ISO-8859-1 (latin1). Offending characters: " +
-        details,
-    ]);
-  }
+  const sourceErr = formatLatin1Error("Source", args.source);
+  if (sourceErr) return sourceErr;
 
   if (args.header_source !== undefined) {
-    const hValidation = validateLatin1(args.header_source);
-    if (!hValidation.ok) {
-      const details = hValidation.offending!.map((o) => `'${o.char}' (code: ${o.code}) at index ${o.index}`).join(", ");
-      return fail("Header source contains non-latin1 characters.", [
-        "Make sure all characters in the header source are representable in ISO-8859-1 (latin1). Offending characters: " +
-          details,
-      ]);
-    }
+    const headerErr = formatLatin1Error("Header source", args.header_source);
+    if (headerErr) return headerErr;
   }
 
   const result: { ok: boolean; [key: string]: unknown } = { ok: true, className: args.class_name, stPath };

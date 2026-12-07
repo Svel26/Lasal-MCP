@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { selectProjectSchema, selectProjectHandler } from "./tools/selectProject.js";
 import { lasalStatusSchema, lasalStatusHandler } from "./tools/status.js";
 import { inspectProjectSchema, inspectProjectHandler } from "./tools/inspectProject.js";
+import { checkProjectInvariantsSchema, checkProjectInvariantsHandler } from "./tools/checkProjectInvariants.js";
 import { classSourceSchema, classSourceHandler } from "./tools/readClassSource.js";
 import { setTargetIpSchema, setTargetIpHandler } from "./tools/setTargetIp.js";
 import {
@@ -88,8 +89,16 @@ server.tool(
 );
 
 server.tool(
+  "check_project_invariants",
+  "Read-only static preflight check for a CLASS 2 project: missing manifest files, non-C_ prefixed C/C++ files, UTF-8 BOM/smart quotes, bare LF line endings, and duplicate GUID / @CT_ CRC-32 mismatches.",
+  checkProjectInvariantsSchema,
+  { readOnlyHint: true, idempotentHint: true },
+  checkProjectInvariantsHandler,
+);
+
+server.tool(
   "read_class_source",
-  "Read or write a CLASS 2 class source (.st) by class name, with optional .h access. Writes are latin1-validated and require the CLASS 2 IDE to be closed.",
+  "Read, inspect methods, surgically patch, or overwrite a CLASS 2 class source (.st/.h) by class name. Actions: read, list_methods, read_method, patch, write. Writes/patches are latin1-validated and require the CLASS 2 IDE to be closed.",
   classSourceSchema,
   { openWorldHint: false },
   classSourceHandler,

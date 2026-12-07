@@ -1015,3 +1015,129 @@ export function renameMethodInSt(stPath: string, className: string, oldName: str
     return pre + newClassPart + newImplPart;
   });
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// .st method inspection
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface StMethodInfo {
+  name: string;
+  qualifiedName: string;
+  signature: string;
+  startLine: number;
+  endLine: number;
+  lineCount: number;
+  isGenerated: boolean;
+  isImplementation: boolean;
+}
+
+const ST_METHOD_QUALIFIERS = new Set(["VIRTUAL", "GLOBAL", "LOCAL", "TAB", "A_", "C_", "S_"]);
+
+function parseFunctionHeaderName(headerLine: string): { name: string; qualifiedName: string } | null {
+  const withoutComment = headerLine.replace(/\/\/.*$/, "").trim();
+  const m = /^FUNCTION\b(.*)$/i.exec(withoutComment);
+  if (!m) return null;
+  const rest = (m[1] ?? "").trim();
+  if (!rest) return null;
+
+  const tokens = rest
+    .split(/\s+/)
+    .map((t) => t.replace(/[;(].*$/, "").trim())
+    .filter(Boolean);
+  const qualified = tokens.find((t) => t.includes("::"));
+  if (qualified) {
+    const idx = qualified.indexOf("::");
+    const name = qualified.slice(idx + 2) || qualified;
+    return { name, qualifiedName: qualified };
+  }
+
+  for (const tok of tokens) {
+    if (!ST_METHOD_QUALIFIERS.has(tok.toUpperCase())) {
+      return { name: tok, qualifiedName: tok };
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse method implementations (`FUNCTION ... END_FUNCTION`) from a `.st` source string.
+ * Prototypes inside `CLASS ... END_CLASS;` are ignored when `END_CLASS;` is present.
+ */
+export function parseStMethods(source: string): StMethodInfo[] {
+  const lines = source.split(/\r?\n/);
+  let endClassLine = -1;
+  let implLine = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (endClassLine < 0 && /^END_CLASS\b/i.test(trimmed)) {
+      endClassLine = i;
+    }
+    if (implLine < 0 && trimmed.startsWith("//{{LSL_IMPLEMENTATION")) {
+      implLine = i;
+    }
+  }
+
+  const scanStart = endClassLine >= 0 ? endClassLine + 1 : 0;
+  const methods: StMethodInfo[] = [];
+
+  for (let i = scanStart; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (!/^FUNCTION\b/i.test(trimmed)) continue;
+    // Skip single-line prototypes if scanning a file without END_CLASS;
+    if (/;\s*(?:\/\/.*)?$/.test(trimmed)) continue;
+
+    const parsed = parseFunctionHeaderName(trimmed);
+    if (!parsed) continue;
+
+    let endIdx = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (/^\s*END_FUNCTION\b/i.test(lines[j]!)) {
+        endIdx = j;
+        break;
+      }
+    }
+    if (endIdx < 0) continue;
+
+    const isGenerated = parsed.name === "@CT_" || parsed.name === "@STD" || (implLine >= 0 && i < implLine);
+    const isImplementation = implLine >= 0 ? i > implLine : !isGenerated;
+
+    methods.push({
+      name: parsed.name,
+      qualifiedName: parsed.qualifiedName,
+      signature: trimmed,
+      startLine: i + 1,
+      endLine: endIdx + 1,
+      lineCount: endIdx - i + 1,
+      isGenerated,
+      isImplementation,
+    });
+
+    i = endIdx;
+  }
+
+  return methods;
+}
+
+/**
+ * Extract a single method block (`FUNCTION ... END_FUNCTION`) by bare name or `Class::Method`.
+ */
+export function extractStMethod(source: string, methodName: string): { method: StMethodInfo; source: string } | null {
+  const methods = parseStMethods(source);
+  const needle = methodName.trim();
+  const needleLower = needle.toLowerCase();
+
+  const method =
+    methods.find((m) => m.name === needle || m.qualifiedName === needle) ??
+    methods.find((m) => m.name.toLowerCase() === needleLower || m.qualifiedName.toLowerCase() === needleLower);
+
+  if (!method) return null;
+
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const lines = source.split(/\r?\n/);
+  return {
+    method,
+    source: lines.slice(method.startLine - 1, method.endLine).join(eol),
+  };
+}

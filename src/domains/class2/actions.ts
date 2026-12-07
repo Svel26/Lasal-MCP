@@ -7,6 +7,7 @@ import { inspectProjectHandler } from "../../tools/inspectProject.js";
 import { manageClass2Handler } from "../../tools/lasalApps.js";
 import { buildProjectHandler, controlPlcHandler, plcValuesHandler } from "../../tools/plcControl.js";
 import { plcDiagnosticsHandler } from "../../tools/plcDiagnostics.js";
+import { checkProjectInvariantsHandler } from "../../tools/checkProjectInvariants.js";
 import { classSourceHandler } from "../../tools/readClassSource.js";
 import { runClass2ScriptHandler } from "../../tools/runClass2Script.js";
 import { runGuidValidation } from "../../tools/validateGuids.js";
@@ -31,7 +32,15 @@ export const class2Actions = [
     schema: z.object({
       lcp_path: lcpPath,
       class_names: z.array(z.string()).optional().describe("Limit full channel details to these class names."),
+      class_prefix: z
+        .array(z.string())
+        .optional()
+        .describe("Filter classes to those whose name starts with any of these prefixes (case-insensitive)."),
       include_networks: z.boolean().optional().default(false).describe("Include network objects."),
+      network_names: z
+        .array(z.string())
+        .optional()
+        .describe("Return only networks matching these names (case-insensitive). Implies include_networks: true."),
       include_connections: z.boolean().optional().default(false).describe("Include network connections."),
     }),
     handler: async (params) => fromToolResponse(await inspectProjectHandler(params)),
@@ -43,6 +52,34 @@ export const class2Actions = [
     examples: [
       { params: {}, note: "Summarize all classes." },
       { params: { include_networks: true, include_connections: true }, note: "Include networks and connections." },
+    ],
+  }),
+
+  defineAction({
+    id: "class2.project.check_invariants",
+    aliases: ["check_project_invariants", "lint_class2"],
+    domain: "class2",
+    summary:
+      "Run a read-only static preflight check on the CLASS 2 project: missing files, C_ C++ prefix, UTF-8 BOM/smart quotes, LF line endings, GUID collisions and @CT_ hashes.",
+    schema: z.object({
+      lcp_path: lcpPath,
+      class_names: z.array(z.string()).optional().describe("Limit class checks to these class names."),
+      class_prefix: z.array(z.string()).optional().describe("Limit class checks to these prefixes (case-insensitive)."),
+      check_guids: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Include read-only GUID collision and @CT_ CRC-32 checks."),
+    }),
+    handler: async (params) => fromToolResponse(await checkProjectInvariantsHandler(params)),
+    risk: "read",
+    destructive: false,
+    requiresConfirm: false,
+    requiresProject: true,
+    tags: ["class2", "project", "lint", "invariants", "preflight", "latin1", "guid"],
+    examples: [
+      { params: {}, note: "Check all project invariants." },
+      { params: { class_prefix: ["Motor"], check_guids: true }, note: "Check a scoped subset of classes." },
     ],
   }),
 
@@ -63,6 +100,90 @@ export const class2Actions = [
     requiresProject: true,
     tags: ["class2", "class", "source", "st", "read"],
     examples: [{ params: { class_name: "Motor" }, note: "Read a class source." }],
+  }),
+
+  defineAction({
+    id: "class2.class.list_methods",
+    aliases: ["list_class_methods", "list_st_methods"],
+    domain: "class2",
+    summary: "List all method bodies in a CLASS 2 .st file with signatures and line ranges.",
+    schema: z.object({
+      class_name: z.string().describe("Class name, e.g. 'Motor'."),
+      lcp_path: lcpPath,
+    }),
+    handler: async (params) => fromToolResponse(await classSourceHandler({ action: "list_methods", ...params })),
+    risk: "read",
+    destructive: false,
+    requiresConfirm: false,
+    requiresProject: true,
+    tags: ["class2", "class", "methods", "st", "read"],
+    examples: [{ params: { class_name: "Motor" }, note: "List methods in a class." }],
+  }),
+
+  defineAction({
+    id: "class2.class.read_method",
+    aliases: ["read_class_method", "read_st_method"],
+    domain: "class2",
+    summary: "Read a single method implementation block (FUNCTION ... END_FUNCTION) from a CLASS 2 .st file.",
+    schema: z.object({
+      class_name: z.string().describe("Class name, e.g. 'Motor'."),
+      method_name: z.string().describe("Method name, bare (e.g. 'Run') or qualified (e.g. 'Motor::Run')."),
+      lcp_path: lcpPath,
+    }),
+    handler: async (params) => fromToolResponse(await classSourceHandler({ action: "read_method", ...params })),
+    risk: "read",
+    destructive: false,
+    requiresConfirm: false,
+    requiresProject: true,
+    tags: ["class2", "class", "method", "st", "read"],
+    examples: [{ params: { class_name: "Motor", method_name: "Run" }, note: "Read one method from a class." }],
+  }),
+
+  defineAction({
+    id: "class2.class.patch_source",
+    aliases: ["patch_class_source", "patch_st"],
+    domain: "class2",
+    summary:
+      "Surgically patch a CLASS 2 class source (.st or .h) with exact search/replace edits, preserving latin1 encoding and line endings.",
+    schema: z.object({
+      class_name: z.string().describe("Class name, e.g. 'Motor'."),
+      lcp_path: lcpPath,
+      target: z.enum(["st", "h"]).optional().default("st").describe("Target file ('st' or 'h'). Default 'st'."),
+      edits: z
+        .array(
+          z.object({
+            old_text: z.string().min(1).describe("Exact existing snippet to replace."),
+            new_text: z.string().describe("Replacement latin1-compatible text."),
+            replace_all: z
+              .boolean()
+              .optional()
+              .default(false)
+              .describe("Replace all occurrences instead of requiring a unique match."),
+          }),
+        )
+        .min(1)
+        .describe("Ordered search/replace edits applied atomically."),
+      expected_stamp: z
+        .object({ mtimeMs: z.number(), size: z.number() })
+        .optional()
+        .describe("Stamp returned by read_source/list_methods/read_method. Rejects the patch if the file changed."),
+    }),
+    handler: async (params) => fromToolResponse(await classSourceHandler({ action: "patch", ...params })),
+    risk: "write",
+    destructive: false,
+    requiresConfirm: false,
+    requiresProject: true,
+    tags: ["class2", "class", "patch", "source", "st", "edit"],
+    examples: [
+      {
+        params: {
+          class_name: "Motor",
+          edits: [{ old_text: "s_Speed := speed;", new_text: "s_Speed := speed * 2;" }],
+        },
+        note: "Patch a single statement without rewriting the whole .st file.",
+      },
+    ],
+    hints: ["Prefer class2.class.patch_source over write_source for targeted edits. CLASS 2 IDE must be closed."],
   }),
 
   defineAction({
@@ -92,7 +213,7 @@ export const class2Actions = [
         note: "Replace a class source. Keep the generated regions intact.",
       },
     ],
-    hints: ["The CLASS 2 IDE must be closed. The write is latin1-validated and backed up for rollback."],
+    hints: ["Prefer class2.class.patch_source for surgical edits to existing classes. The CLASS 2 IDE must be closed."],
   }),
 
   defineAction({

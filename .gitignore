@@ -36,3 +36,10 @@ coverage/
 
 # Scratch/temp files
 tmp/
+
+# Local LASAL test solution (licensed install required; not used by CI).
+# Lab tests create fresh projects at test time instead (see vitest.lab.config.ts).
+/Lasal-MCP-Solution/
+
+#opencode
+opencode.json
